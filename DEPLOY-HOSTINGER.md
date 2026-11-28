@@ -66,7 +66,10 @@ hPanel → **Emails** → buat akun `noreply@domainanda.com`. Isi `SMTP_USER` de
      -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 48 | ForEach-Object {[char]$_})
      ```
    - `ENCRYPTION_KEY` **jangan pernah diganti** setelah ada data, karena password akun pantau dienkripsi dengan kunci ini.
-5. Klik **Deploy**. Build otomatis menjalankan `prisma migrate deploy`, sehingga tabel dibuat di Neon.
+5. Klik **Deploy**. Build (`scripts/build.mjs`) otomatis menjalankan `prisma migrate deploy`, sehingga tabel dibuat di Neon.
+   - **Environment variables harus diisi SEBELUM deploy.** Jika `DATABASE_URL` belum ada, build tetap selesai tetapi migrasi dilewati (lihat peringatan di log build). Isi variabelnya lalu klik **Redeploy**.
+   - `DIRECT_URL` boleh dikosongkan: otomatis memakai `DATABASE_URL` tanpa `-pooler`.
+   - Error lama `Prisma schema validation - (get-config wasm)` berarti `DATABASE_URL`/`DIRECT_URL` tidak tersedia saat build. Versi ini sudah menanganinya.
 
 ## 6. Cek deploy
 
