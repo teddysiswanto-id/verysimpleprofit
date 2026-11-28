@@ -1,0 +1,511 @@
+// Skema database Web EA & Copytrade
+// Semua timestamp disimpan UTC (timestamptz); tanggal lisensi disimpan sebagai DATE (tanggal WIB).
+// Uang dalam rupiah (Int).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ───────────────────────── Enum ─────────────────────────
+
+enum Role {
+  MEMBER
+  EDITOR
+  ADMIN
+}
+
+enum ProductType {
+  EA
+  COPYTRADE
+}
+
+enum ProductStatus {
+  ACTIVE
+  INACTIVE
+  COMING_SOON
+}
+
+enum Platform {
+  MT4
+  MT5
+}
+
+enum IbStatus {
+  UNDER_IB
+  NON_IB
+}
+
+enum OrderStatus {
+  VERIFYING_IB  // Menunggu Verifikasi IB (order Under IB, sebelum bayar)
+  UNPAID        // Menunggu Pembayaran
+  VERIFYING     // Menunggu Verifikasi (bukti diunggah)
+  AWAITING_FILE // Menunggu File
+  ACTIVE        // Aktif
+  EXPIRING      // Akan Berakhir (H-7)
+  ENDED         // Berakhir
+  EXPIRED       // Kedaluwarsa (tidak dibayar)
+  REJECTED      // Ditolak
+}
+
+enum PaymentMethod {
+  BANK_TRANSFER
+}
+
+enum PaymentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum SwapStatus {
+  PENDING
+  APPROVED // disetujui, menunggu file baru
+  DONE     // file baru diunggah
+  REJECTED
+}
+
+enum IbSource {
+  FOLLOW_FORM
+  ORDER
+  ADMIN
+}
+
+enum ResultKind {
+  BACKTEST
+  LIVE
+}
+
+enum PostStatus {
+  DRAFT
+  SCHEDULED
+  PUBLISHED
+}
+
+enum OutboxStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+// ───────────────────────── Pengguna ─────────────────────────
+
+model User {
+  id          String   @id @default(cuid())
+  firebaseUid String   @unique @map("firebase_uid")
+  email       String   @unique
+  name        String
+  photoUrl    String?  @map("photo_url")
+  whatsapp    String?
+  role        Role     @default(MEMBER)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  orders          Order[]
+  ibAccounts      IbAccount[]     @relation("IbOwner")
+  monitorRequests MonitorRequest[]
+  posts           Post[]
+
+  @@map("users")
+}
+
+// ───────────────────────── Broker & Produk ─────────────────────────
+
+model Broker {
+  id        String  @id @default(cuid())
+  name      String  @unique
+  ibLink    String  @map("ib_link")
+  isActive  Boolean @default(true) @map("is_active")
+  sortOrder Int     @default(0) @map("sort_order")
+
+  copytradeProducts Product[]       @relation("CopytradeBroker")
+  supportedBy       ProductBroker[]
+  ibAccounts        IbAccount[]
+
+  @@map("brokers")
+}
+
+model Product {
+  id          String        @id @default(cuid())
+  type        ProductType
+  name        String
+  slug        String        @unique
+  shortDesc   String        @map("short_desc")
+  body        String        @default("")
+  imageUrl    String?       @map("image_url")
+  status      ProductStatus @default(ACTIVE)
+  sortOrder   Int           @default(0) @map("sort_order")
+
+  // EA
+  platform    Platform?
+  priceIb     Int?          @map("price_ib")      // per akun per bulan
+  priceNonIb  Int?          @map("price_non_ib")  // per akun per bulan
+  minCapital  Int?          @map("min_capital")
+
+  // Copytrade
+  brokerId      String?     @map("broker_id")
+  broker        Broker?     @relation("CopytradeBroker", fields: [brokerId], references: [id])
+  copytradeLink String?     @map("copytrade_link")
+  instructions  String?
+  feeNote       String?     @map("fee_note")
+
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+
+  durations       ProductDuration[]
+  brokers         ProductBroker[]
+  orders          Order[]
+  results         PerformanceResult[]
+  monitorAccount  MonitorAccount?
+  monitorRequests MonitorRequest[]
+  posts           Post[]
+
+  @@index([type, status, sortOrder])
+  @@map("products")
+}
+
+model ProductDuration {
+  id              String  @id @default(cuid())
+  productId       String  @map("product_id")
+  product         Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  months          Int
+  discountPercent Int     @default(0) @map("discount_percent")
+
+  @@unique([productId, months])
+  @@map("product_durations")
+}
+
+model ProductBroker {
+  productId String  @map("product_id")
+  brokerId  String  @map("broker_id")
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  broker    Broker  @relation(fields: [brokerId], references: [id], onDelete: Cascade)
+
+  @@id([productId, brokerId])
+  @@map("product_brokers")
+}
+
+// ───────────────────────── Order & Lisensi ─────────────────────────
+
+model Order {
+  id              String      @id @default(cuid())
+  number          String      @unique // mis. EA-20261127-0001
+  userId          String      @map("user_id")
+  user            User        @relation(fields: [userId], references: [id])
+  productId       String      @map("product_id")
+  product         Product     @relation(fields: [productId], references: [id])
+  ibStatus        IbStatus    @map("ib_status")
+  months          Int
+  accountsCount   Int         @map("accounts_count")
+  pricePerAccount Int         @map("price_per_account") // per bulan, sebelum diskon
+  discountPercent Int         @default(0) @map("discount_percent")
+  subtotal        Int
+  uniqueCode      Int         @map("unique_code")
+  total           Int
+  status          OrderStatus
+  payDeadline     DateTime?   @map("pay_deadline") @db.Timestamptz
+  activatedAt     DateTime?   @map("activated_at") @db.Timestamptz
+  startsOn        DateTime?   @map("starts_on") @db.Date
+  endsOn          DateTime?   @map("ends_on") @db.Date
+  rejectReason    String?     @map("reject_reason")
+  parentOrderId   String?     @map("parent_order_id")
+  parentOrder     Order?      @relation("Renewal", fields: [parentOrderId], references: [id])
+  renewals        Order[]     @relation("Renewal")
+  reminder7Sent   Boolean     @default(false) @map("reminder7_sent")
+  reminder1Sent   Boolean     @default(false) @map("reminder1_sent")
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  accounts     OrderAccount[]
+  payments     Payment[]
+  licenseFiles LicenseFile[]
+
+  @@index([status])
+  @@index([userId, status])
+  @@index([endsOn])
+  @@map("orders")
+}
+
+model OrderAccount {
+  id            String    @id @default(cuid())
+  orderId       String    @map("order_id")
+  order         Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  accountNumber String    @map("account_number")
+  server        String
+  ibVerified    Boolean   @default(false) @map("ib_verified")
+  lastSwapAt    DateTime? @map("last_swap_at") @db.Timestamptz
+
+  history      AccountHistory[]
+  swapRequests SwapRequest[]
+
+  @@unique([orderId, accountNumber])
+  @@map("order_accounts")
+}
+
+model AccountHistory {
+  id             String       @id @default(cuid())
+  orderAccountId String       @map("order_account_id")
+  orderAccount   OrderAccount @relation(fields: [orderAccountId], references: [id], onDelete: Cascade)
+  oldNumber      String       @map("old_number")
+  oldServer      String       @map("old_server")
+  newNumber      String       @map("new_number")
+  newServer      String       @map("new_server")
+  changedAt      DateTime     @default(now()) @map("changed_at") @db.Timestamptz
+
+  @@map("account_history")
+}
+
+model Payment {
+  id         String        @id @default(cuid())
+  orderId    String        @map("order_id")
+  order      Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  method     PaymentMethod @default(BANK_TRANSFER)
+  amount     Int
+  proofKey   String?       @map("proof_key") // object key di bucket R2 privat
+  status     PaymentStatus @default(PENDING)
+  verifiedBy String?       @map("verified_by")
+  verifiedAt DateTime?     @map("verified_at") @db.Timestamptz
+  note       String?
+  createdAt  DateTime      @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([orderId])
+  @@map("payments")
+}
+
+model LicenseFile {
+  id         String   @id @default(cuid())
+  orderId    String   @map("order_id")
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  version    Int
+  fileKey    String   @map("file_key") // object key di bucket R2 privat
+  fileName   String   @map("file_name")
+  uploadedBy String   @map("uploaded_by")
+  uploadedAt DateTime @default(now()) @map("uploaded_at") @db.Timestamptz
+  isActive   Boolean  @default(true) @map("is_active")
+
+  @@unique([orderId, version])
+  @@map("license_files")
+}
+
+model SwapRequest {
+  id             String       @id @default(cuid())
+  orderAccountId String       @map("order_account_id")
+  orderAccount   OrderAccount @relation(fields: [orderAccountId], references: [id], onDelete: Cascade)
+  oldNumber      String       @map("old_number")
+  oldServer      String       @map("old_server")
+  newNumber      String       @map("new_number")
+  newServer      String       @map("new_server")
+  status         SwapStatus   @default(PENDING)
+  reason         String?
+  decidedBy      String?      @map("decided_by")
+  decidedAt      DateTime?    @map("decided_at") @db.Timestamptz
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([status])
+  @@map("swap_requests")
+}
+
+model IbAccount {
+  id            String    @id @default(cuid())
+  brokerId      String    @map("broker_id")
+  broker        Broker    @relation(fields: [brokerId], references: [id])
+  accountNumber String    @map("account_number")
+  userId        String?   @map("user_id")
+  user          User?     @relation("IbOwner", fields: [userId], references: [id])
+  source        IbSource
+  verifiedAt    DateTime? @map("verified_at") @db.Timestamptz
+  verifiedBy    String?   @map("verified_by")
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@unique([brokerId, accountNumber])
+  @@map("ib_accounts")
+}
+
+// ───────────────────────── Akun Pantau ─────────────────────────
+
+model MonitorAccount {
+  id                String   @id @default(cuid())
+  productId         String   @unique @map("product_id")
+  product           Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  accountNumber     String   @map("account_number")
+  server            String
+  platform          Platform
+  passwordEnc       String   @map("password_enc") // AES-256-GCM
+  passwordChangedAt DateTime @map("password_changed_at") @db.Timestamptz
+
+  @@map("monitor_accounts")
+}
+
+model MonitorRequest {
+  id        String   @id @default(cuid())
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId String   @map("product_id")
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([userId, productId, createdAt])
+  @@map("monitor_requests")
+}
+
+// ───────────────────────── Konten Landing ─────────────────────────
+
+model Testimonial {
+  id            String   @id @default(cuid())
+  name          String
+  photoUrl      String?  @map("photo_url")
+  quote         String
+  screenshotUrl String?  @map("screenshot_url")
+  isActive      Boolean  @default(true) @map("is_active")
+  sortOrder     Int      @default(0) @map("sort_order")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("testimonials")
+}
+
+model PerformanceResult {
+  id            String     @id @default(cuid())
+  productId     String?    @map("product_id")
+  product       Product?   @relation(fields: [productId], references: [id], onDelete: SetNull)
+  kind          ResultKind
+  title         String
+  period        String
+  profitPct     Decimal    @map("profit_pct") @db.Decimal(10, 2)
+  maxDrawdown   Decimal    @map("max_drawdown") @db.Decimal(10, 2)
+  winRate       Decimal    @map("win_rate") @db.Decimal(5, 2)
+  profitFactor  Decimal    @map("profit_factor") @db.Decimal(6, 2)
+  equityJson    Json?      @map("equity_json") // [{ "t": "2026-01", "v": 10000 }, ...]
+  screenshotUrl String?    @map("screenshot_url")
+  isActive      Boolean    @default(true) @map("is_active")
+  sortOrder     Int        @default(0) @map("sort_order")
+
+  @@map("performance_results")
+}
+
+model Faq {
+  id        String  @id @default(cuid())
+  question  String
+  answer    String
+  isActive  Boolean @default(true) @map("is_active")
+  sortOrder Int     @default(0) @map("sort_order")
+
+  @@map("faqs")
+}
+
+// ───────────────────────── Artikel ─────────────────────────
+
+model Category {
+  id    String @id @default(cuid())
+  name  String
+  slug  String @unique
+  posts Post[]
+
+  @@map("categories")
+}
+
+model Tag {
+  id    String    @id @default(cuid())
+  name  String
+  slug  String    @unique
+  posts PostTag[]
+
+  @@map("tags")
+}
+
+model Post {
+  id               String     @id @default(cuid())
+  title            String
+  slug             String     @unique
+  excerpt          String     @default("")
+  content          String     @default("") // HTML dari editor
+  coverUrl         String?    @map("cover_url")
+  status           PostStatus @default(DRAFT)
+  publishAt        DateTime?  @map("publish_at") @db.Timestamptz
+  metaTitle        String?    @map("meta_title")
+  metaDesc         String?    @map("meta_desc")
+  ogImageUrl       String?    @map("og_image_url")
+  categoryId       String?    @map("category_id")
+  category         Category?  @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  relatedProductId String?    @map("related_product_id")
+  relatedProduct   Product?   @relation(fields: [relatedProductId], references: [id], onDelete: SetNull)
+  authorId         String?    @map("author_id")
+  author           User?      @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  createdAt        DateTime   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime   @updatedAt @map("updated_at") @db.Timestamptz
+
+  tags PostTag[]
+
+  @@index([status, publishAt])
+  @@map("posts")
+}
+
+model PostTag {
+  postId String @map("post_id")
+  tagId  String @map("tag_id")
+  post   Post   @relation(fields: [postId], references: [id], onDelete: Cascade)
+  tag    Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([postId, tagId])
+  @@map("post_tags")
+}
+
+// ───────────────────────── Sistem ─────────────────────────
+
+model Setting {
+  key   String @id
+  value Json
+
+  @@map("settings")
+}
+
+model EmailTemplate {
+  key     String @id
+  subject String
+  body    String // teks dengan placeholder {{nama}}
+
+  @@map("email_templates")
+}
+
+model EmailOutbox {
+  id          String       @id @default(cuid())
+  to          String
+  templateKey String       @map("template_key")
+  payload     Json
+  status      OutboxStatus @default(PENDING)
+  attempts    Int          @default(0)
+  lastError   String?      @map("last_error")
+  sentAt      DateTime?    @map("sent_at") @db.Timestamptz
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([status, createdAt])
+  @@map("email_outbox")
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?  @map("user_id")
+  action    String
+  entity    String
+  entityId  String   @map("entity_id")
+  data      Json?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([entity, entityId])
+  @@map("audit_logs")
+}
+
+model CronRun {
+  id         String    @id @default(cuid())
+  job        String
+  startedAt  DateTime  @default(now()) @map("started_at") @db.Timestamptz
+  finishedAt DateTime? @map("finished_at") @db.Timestamptz
+  result     Json?
+
+  @@index([job, startedAt])
+  @@map("cron_runs")
+}
