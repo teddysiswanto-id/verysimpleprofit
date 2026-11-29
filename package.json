@@ -4,7 +4,7 @@
   "private": true,
   "description": "Web penyewaan EA MT4/MT5 & copytrade",
   "engines": {
-    "node": ">=24"
+    "node": "24.x"
   },
   "scripts": {
     "dev": "next dev",
